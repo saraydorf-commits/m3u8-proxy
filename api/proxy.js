@@ -9,6 +9,11 @@ export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', '*');
 
+  // Canlı yayının donmasını önlemek için önbelleği (Cache) tamamen kapat
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
@@ -36,7 +41,7 @@ export default async function handler(req, res) {
     return res.status(400).send('Hata: URL parametresi eksik.');
   }
 
-  const fetchWithRedirect = (urlStr, redirectCount = 0) => {
+  const connectStream = (urlStr, redirectCount = 0) => {
     return new Promise((resolve, reject) => {
       if (redirectCount > 5) return reject(new Error('Çok fazla yönlendirme'));
 
@@ -53,11 +58,12 @@ export default async function handler(req, res) {
         port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
         path: parsed.pathname + parsed.search,
         method: 'GET',
-        insecureHTTPParser: true, // Standart dışı IPTV sunucu başlıklarına izin verir
-        rejectUnauthorized: false, // SSL sertifika hatalarını yoksayar
+        insecureHTTPParser: true,
+        rejectUnauthorized: false,
         timeout: 15000,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          // IPTV sunucularının kabul ettiği VLC istemci kimliği
+          'User-Agent': 'VLC/3.0.18 LibVLC/3.0.18',
           'Accept': '*/*',
           'Connection': 'close'
         }
@@ -67,24 +73,14 @@ export default async function handler(req, res) {
         if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
           const nextUrl = new URL(response.headers.location, urlStr).href;
           response.resume();
-          return resolve(fetchWithRedirect(nextUrl, redirectCount + 1));
+          return resolve(connectStream(nextUrl, redirectCount + 1));
         }
-
-        const chunks = [];
-        response.on('data', (chunk) => chunks.push(chunk));
-        response.on('end', () => {
-          resolve({
-            statusCode: response.statusCode,
-            headers: response.headers,
-            body: Buffer.concat(chunks),
-            effectiveUrl: urlStr
-          });
-        });
+        resolve({ response, effectiveUrl: urlStr });
       });
 
       request.on('timeout', () => {
         request.destroy();
-        reject(new Error('Bağlantı zaman aşımına uğradı (Sunucu IP adresini engelliyor olabilir)'));
+        reject(new Error('Bağlantı zaman aşımına uğradı'));
       });
 
       request.on('error', (err) => reject(err));
@@ -93,49 +89,60 @@ export default async function handler(req, res) {
   };
 
   try {
-    const result = await fetchWithRedirect(targetUrl);
-    const contentType = result.headers['content-type'] || '';
+    const { response, effectiveUrl } = await connectStream(targetUrl);
+    const contentType = response.headers['content-type'] || '';
 
     if (contentType) {
       res.setHeader('Content-Type', contentType);
     }
 
-    if (
-      result.effectiveUrl.includes('.m3u8') ||
-      contentType.includes('mpegurl') ||
-      contentType.includes('x-mpegurl')
-    ) {
-      const text = result.body.toString('utf8');
+    const isM3u8 =
+      effectiveUrl.toLowerCase().includes('.m3u8') ||
+      contentType.toLowerCase().includes('mpegurl') ||
+      contentType.toLowerCase().includes('x-mpegurl');
 
-      if (text.includes('#EXTM3U')) {
-        const protocol = req.headers['x-forwarded-proto'] || 'https';
-        const proxySelf = `${protocol}://${req.headers.host}/api/proxy?url=`;
-        const baseUrl = result.effectiveUrl.substring(0, result.effectiveUrl.lastIndexOf('/') + 1);
-        const effectiveOrigin = new URL(result.effectiveUrl).origin;
-
-        const toProxyUrl = (rawUrl) => {
-          let fullUrl = rawUrl.trim();
-          if (!fullUrl.startsWith('http://') && !fullUrl.startsWith('https://')) {
-            fullUrl = fullUrl.startsWith('/') ? effectiveOrigin + fullUrl : baseUrl + fullUrl;
-          }
-          return proxySelf + encodeURIComponent(fullUrl);
-        };
-
-        const lines = text.split('\n').map((line) => {
-          const trimmed = line.trim();
-          if (!trimmed) return line;
-          if (trimmed.startsWith('#')) {
-            return trimmed.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${toProxyUrl(uri)}"`);
-          }
-          return toProxyUrl(trimmed);
-        });
-
-        return res.status(result.statusCode).send(lines.join('\n'));
+    if (isM3u8) {
+      // M3U8 listesini oku ve içindeki linkleri proxy'ye yönlendir
+      const chunks = [];
+      for await (const chunk of response) {
+        chunks.push(chunk);
       }
+      const text = Buffer.concat(chunks).toString('utf8');
+
+      const protocol = req.headers['x-forwarded-proto'] || 'https';
+      const proxySelf = `${protocol}://${req.headers.host}/api/proxy?url=`;
+      const baseUrl = effectiveUrl.substring(0, effectiveUrl.lastIndexOf('/') + 1);
+      const effectiveOrigin = new URL(effectiveUrl).origin;
+
+      const toProxyUrl = (rawUrl) => {
+        let fullUrl = rawUrl.trim();
+        if (!fullUrl.startsWith('http://') && !fullUrl.startsWith('https://')) {
+          fullUrl = fullUrl.startsWith('/') ? effectiveOrigin + fullUrl : baseUrl + fullUrl;
+        }
+        return proxySelf + encodeURIComponent(fullUrl);
+      };
+
+      const lines = text.split('\n').map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+        if (trimmed.startsWith('#')) {
+          return trimmed.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${toProxyUrl(uri)}"`);
+        }
+        return toProxyUrl(trimmed);
+      });
+
+      return res.status(response.statusCode).send(lines.join('\n'));
+    } else {
+      // Canlı akışı (.ts parçalarını) hafızada bekletmeden anında oynatıcıya aktar (Streaming)
+      res.status(response.statusCode);
+      
+      // İzleyici sayfayı kapatırsa arka plan bağlantısını hemen kes
+      req.on('close', () => {
+        response.destroy();
+      });
+
+      response.pipe(res);
     }
-
-    return res.status(result.statusCode).send(result.body);
-
   } catch (err) {
     return res.status(502).send('Sunucu bağlantı hatası: ' + err.message);
   }
