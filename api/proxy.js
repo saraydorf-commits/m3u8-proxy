@@ -8,11 +8,7 @@ export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', '*');
-
-  // Canlı yayının donmasını önlemek için önbelleği (Cache) tamamen kapat
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0, proxy-revalidate');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -62,7 +58,6 @@ export default async function handler(req, res) {
         rejectUnauthorized: false,
         timeout: 15000,
         headers: {
-          // IPTV sunucularının kabul ettiği VLC istemci kimliği
           'User-Agent': 'VLC/3.0.18 LibVLC/3.0.18',
           'Accept': '*/*',
           'Connection': 'close'
@@ -96,53 +91,69 @@ export default async function handler(req, res) {
       res.setHeader('Content-Type', contentType);
     }
 
-    const isM3u8 =
-      effectiveUrl.toLowerCase().includes('.m3u8') ||
-      contentType.toLowerCase().includes('mpegurl') ||
-      contentType.toLowerCase().includes('x-mpegurl');
-
-    if (isM3u8) {
-      // M3U8 listesini oku ve içindeki linkleri proxy'ye yönlendir
-      const chunks = [];
-      for await (const chunk of response) {
-        chunks.push(chunk);
+    // İlk gelen veri paketini kontrol et (M3U8 metni mi yoksa canlı video akışı mı?)
+    response.once('readable', () => {
+      const firstChunk = response.read();
+      if (!firstChunk) {
+        return res.status(response.statusCode).end();
       }
-      const text = Buffer.concat(chunks).toString('utf8');
 
-      const protocol = req.headers['x-forwarded-proto'] || 'https';
-      const proxySelf = `${protocol}://${req.headers.host}/api/proxy?url=`;
-      const baseUrl = effectiveUrl.substring(0, effectiveUrl.lastIndexOf('/') + 1);
-      const effectiveOrigin = new URL(effectiveUrl).origin;
+      const headerStr = firstChunk.slice(0, 20).toString('utf8');
 
-      const toProxyUrl = (rawUrl) => {
-        let fullUrl = rawUrl.trim();
-        if (!fullUrl.startsWith('http://') && !fullUrl.startsWith('https://')) {
-          fullUrl = fullUrl.startsWith('/') ? effectiveOrigin + fullUrl : baseUrl + fullUrl;
-        }
-        return proxySelf + encodeURIComponent(fullUrl);
-      };
+      // Eğer gerçekten #EXTM3U ile başlayan bir metin listesi ise:
+      if (headerStr.includes('#EXTM3U')) {
+        const chunks = [firstChunk];
+        let totalBytes = firstChunk.length;
 
-      const lines = text.split('\n').map((line) => {
-        const trimmed = line.trim();
-        if (!trimmed) return line;
-        if (trimmed.startsWith('#')) {
-          return trimmed.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${toProxyUrl(uri)}"`);
-        }
-        return toProxyUrl(trimmed);
-      });
+        response.on('data', (chunk) => {
+          totalBytes += chunk.length;
+          // Güvenlik kilidi: M3U8 metni 2 MB'ı geçerse RAM dolmasın diye kes
+          if (totalBytes > 2 * 1024 * 1024) {
+            response.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
 
-      return res.status(response.statusCode).send(lines.join('\n'));
-    } else {
-      // Canlı akışı (.ts parçalarını) hafızada bekletmeden anında oynatıcıya aktar (Streaming)
-      res.status(response.statusCode);
-      
-      // İzleyici sayfayı kapatırsa arka plan bağlantısını hemen kes
-      req.on('close', () => {
-        response.destroy();
-      });
+        response.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const protocol = req.headers['x-forwarded-proto'] || 'https';
+          const proxySelf = `${protocol}://${req.headers.host}/api/proxy?url=`;
+          const baseUrl = effectiveUrl.substring(0, effectiveUrl.lastIndexOf('/') + 1);
+          const effectiveOrigin = new URL(effectiveUrl).origin;
 
-      response.pipe(res);
-    }
+          const toProxyUrl = (rawUrl) => {
+            let fullUrl = rawUrl.trim();
+            if (!fullUrl.startsWith('http://') && !fullUrl.startsWith('https://')) {
+              fullUrl = fullUrl.startsWith('/') ? effectiveOrigin + fullUrl : baseUrl + fullUrl;
+            }
+            return proxySelf + encodeURIComponent(fullUrl);
+          };
+
+          const lines = text.split('\n').map((line) => {
+            const trimmed = line.trim();
+            if (!trimmed) return line;
+            if (trimmed.startsWith('#')) {
+              return trimmed.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${toProxyUrl(uri)}"`);
+            }
+            return toProxyUrl(trimmed);
+          });
+
+          res.status(response.statusCode).send(lines.join('\n'));
+        });
+      } else {
+        // Eğer #EXTM3U değilse (doğrudan canlı video akışı ise), RAM'e almadan doğrudan aktar!
+        res.status(response.statusCode);
+        res.write(firstChunk);
+
+        req.on('close', () => {
+          response.destroy();
+        });
+
+        response.pipe(res);
+      }
+    });
+
   } catch (err) {
     return res.status(502).send('Sunucu bağlantı hatası: ' + err.message);
   }
